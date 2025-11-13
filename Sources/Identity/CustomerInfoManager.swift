@@ -333,7 +333,8 @@ class CustomerInfoManager {
     }
 
     private func sendUpdateIfChanged(customerInfo: CustomerInfo) {
-        return self.modifyData {
+        // Extract data needed for notification while holding the lock, then release before dispatching
+        let notificationData: (observers: [Int: CustomerInfoChangeClosure], previous: CustomerInfo?)? = self.modifyData {
             let lastSentCustomerInfo = $0.lastSentCustomerInfo
 
             if #available(iOS 15.0, tvOS 15.0, macOS 12.0, watchOS 8.0, *) {
@@ -343,7 +344,7 @@ class CustomerInfoManager {
             }
 
             guard !$0.customerInfoObserversByIdentifier.isEmpty, lastSentCustomerInfo != customerInfo else {
-                return
+                return nil
             }
 
             if $0.lastSentCustomerInfo != nil {
@@ -354,9 +355,16 @@ class CustomerInfoManager {
 
             $0.lastSentCustomerInfo = customerInfo
 
-            // This must be async to prevent deadlocks if the observer calls a method that ends up reading
-            // this class' data. By making it async, the closure is invoked outside of the lock.
-            self.operationDispatcher.dispatchAsyncOnMainThread { [observers = $0.customerInfoObserversByIdentifier] in
+            // Capture observers and previous customer info to use outside the lock
+            return (observers: $0.customerInfoObserversByIdentifier, previous: lastSentCustomerInfo)
+        }
+
+        // Dispatch to main thread AFTER releasing the lock to prevent deadlocks
+        // This ensures that if an observer calls a method that reads this class' data,
+        // the lock will be available and won't cause a deadlock
+        if let notificationData = notificationData {
+            self.operationDispatcher.dispatchAsyncOnMainThread { [observers = notificationData.observers,
+                                                                   lastSentCustomerInfo = notificationData.previous] in
                 for closure in observers.values {
                     closure(lastSentCustomerInfo, customerInfo)
                 }
